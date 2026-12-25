@@ -1,0 +1,53 @@
+#include <tunables/global>
+
+# BPU Utility Monitor: Python app plus a headless Chromium (Playwright) that signs in
+# to the BPU portal. It starts as root only to hand its data folders to the "bpu"
+# user, then drops to that user. Anything not allowed here (mounts, raw sockets,
+# kernel modules, other capabilities) is refused.
+profile bpu_utility_monitor flags=(attach_disconnected,mediate_deleted) {
+  #include <abstractions/base>
+
+  # Files: code, libraries and the browser are read-only; data goes to /data and /tmp
+  file,
+  /init ix,
+  /sbin/docker-init ix,
+  /usr/local/bin/** ix,
+  /usr/bin/** ix,
+  /bin/** ix,
+  /ms-playwright/** ix,
+  deny /app/** wl,
+  deny /usr/** wl,
+  deny /etc/** wl,
+  deny /bin/** wl,
+  deny /sbin/** wl,
+  deny /lib/** wl,
+  deny /ms-playwright/** wl,
+  deny /proc/sys/** wl,
+  deny /sys/** wl,
+  deny /proc/sysrq-trigger rwkl,
+  deny /proc/kcore rwkl,
+  deny /sys/firmware/** rwkl,
+
+  # Start-up as root: give the data folders to the "bpu" user, then switch to it
+  capability chown,
+  capability fowner,
+  capability dac_override,
+  capability dac_read_search,
+  capability setuid,
+  capability setgid,
+  # The start-up process (root) passes stop requests on to the app, which runs as "bpu"
+  capability kill,
+
+  # Network: normal TCP/UDP (BPU portal, MQTT, Home Assistant) and local sockets
+  network inet stream,
+  network inet6 stream,
+  network inet dgram,
+  network inet6 dgram,
+  network unix,
+  network netlink raw,
+
+  # Chromium's own processes signal and watch each other
+  signal (receive),
+  signal (send) peer=@{profile_name},
+  ptrace (read, trace) peer=@{profile_name},
+}

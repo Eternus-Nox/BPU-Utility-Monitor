@@ -1,0 +1,18 @@
+alias: BPU Portal - sign-in required or sync failed
+description: Notify an administrator when BPU synchronization needs attention.
+triggers:
+  - trigger: state
+    entity_id: sensor.bpu_utility_monitor_portal_status
+    to: login_required
+  - trigger: state
+    entity_id: sensor.bpu_utility_monitor_portal_status
+    to: error
+actions:
+  - action: persistent_notification.create
+    data:
+      notification_id: bpu_portal_attention
+      title: BPU Utility Monitor
+      message: >-
+        BPU synchronization status: {{ states('sensor.bpu_utility_monitor_portal_status') }}.
+        Open BPU Utilities in Home Assistant to check the connection or sign in again.
+mode: single

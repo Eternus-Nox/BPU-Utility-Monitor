@@ -1,0 +1,55 @@
+# Optional Lovelace view. Paste as a view inside an existing dashboard's raw YAML.
+# For an existing renamed entity or customized node_id, adjust IDs in Home Assistant.
+title: Utilities
+path: bpu-utilities
+icon: mdi:flash-outline
+cards:
+  - type: entities
+    title: BPU Synchronization
+    show_header_toggle: false
+    entities:
+      - sensor.bpu_utility_monitor_portal_status
+      - sensor.bpu_utility_monitor_portal_last_success
+      - sensor.bpu_utility_monitor_portal_last_attempt
+  - type: entities
+    title: Electricity
+    show_header_toggle: false
+    entities:
+      - sensor.bpu_utility_monitor_electricity_today_usage
+      - sensor.bpu_utility_monitor_electricity_today_hour_count
+      - sensor.bpu_utility_monitor_electricity_latest_interval_time
+      - sensor.bpu_utility_monitor_electricity_latest_interval_age_hours
+      - sensor.bpu_utility_monitor_electricity_reading_freshness
+      - sensor.bpu_utility_monitor_electricity_latest_day
+      - sensor.bpu_utility_monitor_electricity_latest_day_usage
+      - sensor.bpu_utility_monitor_electricity_latest_interval_usage
+      - sensor.bpu_utility_monitor_electricity_average_complete_day_usage
+      - sensor.bpu_utility_monitor_electricity_imported_total
+      - sensor.bpu_utility_monitor_electricity_grid_consumption
+  - type: entities
+    title: Water
+    show_header_toggle: false
+    entities:
+      - sensor.bpu_utility_monitor_water_today_gallons
+      - sensor.bpu_utility_monitor_water_today_hour_count
+      - sensor.bpu_utility_monitor_water_latest_interval_gallons
+      - sensor.bpu_utility_monitor_water_latest_interval_time
+      - sensor.bpu_utility_monitor_water_latest_interval_age_hours
+      - sensor.bpu_utility_monitor_water_reading_freshness
+      - sensor.bpu_utility_monitor_water_latest_day
+      - sensor.bpu_utility_monitor_water_latest_day_gallons
+      - sensor.bpu_utility_monitor_water_average_complete_day_gallons
+      - sensor.bpu_utility_monitor_water_imported_total_gallons
+      - sensor.bpu_utility_monitor_water_consumption
+
+  - type: entities
+    title: Current utility prices
+    show_header_toggle: false
+    entities:
+      - sensor.bpu_utility_monitor_electricity_price
+      - sensor.bpu_utility_monitor_electricity_base
+      - sensor.bpu_utility_monitor_electricity_fac
+      - sensor.bpu_utility_monitor_water_price
+      - sensor.bpu_utility_monitor_water_sewer_price
+      - sensor.bpu_utility_monitor_fac_effective
+      - sensor.bpu_utility_monitor_rate_status
