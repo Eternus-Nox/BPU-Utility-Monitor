@@ -32,7 +32,7 @@ Copy the **bpu_utility_monitor/** directory into Home Assistant's **local_apps/*
 
 Read `bpu_utility_monitor/DOCS.md` for the full installation, security, configuration, and troubleshooting guide. The optional Dashboard-View.yaml and Sync-Alert-Automation.yaml are examples for Home Assistant, using the default MQTT entity names; import only the desired portions into your existing dashboard/automation.
 
-This is a local app preview build. Manual PDF import and local software tests passed; the live portal CSV, Home Assistant Supervisor install, and live MQTT still must be validated on your system.
+It has been installed and used on a real Home Assistant OS with a real BPU account.
 
 For updates, replace the local app folder (same slug), refresh the local app store, and choose Update. Do not uninstall if retaining your database. After a successful electricity import, select BPU Electricity Grid Consumption under Settings → Dashboards → Energy → Electricity grid. Read the timing limitation in DOCS.md.
 
