@@ -18,6 +18,7 @@ class FakeFlow:
         self.logins, self.verifies, self.started = [], [], 0
 
     def close(self): pass
+    def texted(self): return False
 
     def login(self, email, password):
         self.logins.append((email, password))

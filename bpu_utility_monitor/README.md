@@ -9,6 +9,6 @@ Monitor Jamestown BPU electricity and water in Home Assistant OS. The app (forme
 - Native Energy dashboard compatible cumulative electricity grid and water consumption sensors (and, since 0.4.0, hourly statistics in the hour they belong to).
 - Hourly electricity and hourly water, including CCF-to-gallon conversion, date-aware daily history, and duplicate protection.
 
-**Tested:** It runs on a real Home Assistant OS with a real BPU account. There it signs in, exports hourly electricity and water, and puts both in the Energy dashboard with costs. Automatic sign-in works only as long as BPU doesn't ask for a code. If it does, the app pauses and asks you to sign in.
+**Tested:** It runs on a real Home Assistant OS with a real BPU account. There it signs in, exports hourly electricity and water, and puts both in the Energy dashboard with costs. Signing in again by itself, with or without a code, was tested on a copy of BPU's sign-in page. It hasn't been seen on the real one yet.
 
 No account details or real readings are in this package.

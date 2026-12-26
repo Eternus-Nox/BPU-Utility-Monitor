@@ -78,15 +78,35 @@ The native Energy dashboard continues to calculate changes at synchronization ti
 - `mqtt_discovery_prefix` and `node_id`: keep defaults unless your broker uses a customized prefix or you need multiple instances. Keep node_id stable across upgrades.
 - `electricity_meter` and `water_meter`: optional exact visible meter selector labels if the account lists multiple meters. Leave empty for a single meter. A changed account/meter should not be mixed with previously stored readings; use a dedicated node and review its data.
 
+## Verification codes
+
+BPU can ask for a six-digit code when you sign in. There are three ways to handle it:
+
+| At BPU | In this app | Signs in by itself |
+|---|---|---|
+| Authenticator app | Give it the secret | Yes |
+| Multi-Factor Authentication off | Nothing | Yes |
+| Codes by text message | Type each code yourself | No |
+
+**With an authenticator app:**
+
+1. On account.jamestownnybpu.gov, open your profile. If you get codes by text message now, turn Multi-Factor Authentication off first. Then set it up again and choose **Authenticator App**.
+2. BPU shows a QR code. Scan it with your own authenticator too (Enpass, 1Password, Google Authenticator), so that you can always sign in without this app.
+3. Take a screenshot of the QR code. In **BPU Utilities**, open **Let the app make the codes**, choose the screenshot and press **Save**. You can also paste the secret.
+4. The page shows a code. Type it at BPU to finish the set-up, and keep the recovery code that BPU gives you.
+5. Press **Try automatic sign-in again**, or sign in with **Keep me signed in** ticked.
+
+**Good to know:** the password and the secret are then both in this app. The code still protects your account against someone who only knows your password, but not against someone who gets into your Home Assistant. The secret isn't in backups, so add it again after you restore one. Did a screenshot of the QR code stay on your phone? Delete it, because anyone who has it can make your codes.
+
 ## Data and privacy
 
-SQLite and reports are stored in the app's private persistent `/data/store` folder. The authorized BPU browser session is stored in `/data/secret/bpu-session.json` (0600 permissions); this file is effectively a credential and is excluded from the app's configured backup glob. Check backup settings and protect all backups: meter history and MQTT settings may still be sensitive. The Clear local session control deletes only the local session, not the BPU server session. To revoke remote access use BPU's normal account/session management if available. You will need to sign in again when the session expires, including after restoring a backup without the session. The app exposes no published network port, only Home Assistant ingress. It requests no host networking, privileged access, HA Core administrator API, or Docker access. It uses the Supervisor MQTT service endpoint only and runs the worker/browser as a dedicated non-root user.
+SQLite and reports are stored in the app's private persistent `/data/store` folder. The authorized BPU browser session is stored in `/data/secret/bpu-session.json` (0600 permissions); this file is effectively a credential and is excluded from the app's configured backup glob. So are the saved sign-in and the authenticator secret, if you add them. Check backup settings and protect all backups: meter history and MQTT settings may still be sensitive. The Clear local session control deletes only the local session, not the BPU server session. To revoke remote access use BPU's normal account/session management if available. You will need to sign in again when the session expires, including after restoring a backup without the session. The app exposes no published network port, only Home Assistant ingress. It requests no host networking, privileged access, HA Core administrator API, or Docker access. It uses the Supervisor MQTT service endpoint only and runs the worker/browser as a dedicated non-root user.
 
 ## Important limits and troubleshooting
 
 - **What was tested:** the app runs on a real Home Assistant OS with a real BPU account, and signs in, exports and fills the Energy dashboard there. BPU can change its website at any time. The app stops on unexpected data, unknown addresses or a refusal, and never gets around what the portal doesn't allow. Use only your own account.
-- If the sign-in phase remains “working”, wait for the login operation to finish and refresh. If phone verification fails, use Resend code once and enter the latest code. The page is kept for up to ten minutes. Nothing is entered automatically without your own button press. If a different authentication challenge occurs, stop and use the official portal or manual reports.
-- If the saved session expires, synchronization pauses until you sign in again, unless **Keep me signed in** is on. In that case the app signs in by itself and keeps trying through outages. It pauses, with a Home Assistant notification, only when BPU asks for a code or refuses the password twice. To stop the codes, turn off Multi-Factor Authentication in your profile on the BPU website. Portal rate limits/errors pause until the configured interval or an explicit manual retry.
+- If the sign-in phase remains “working”, wait for the login operation to finish and refresh. If phone verification fails, use Resend code once and enter the latest code. The page is kept for up to ten minutes. A code is entered automatically only if you gave the app your own authenticator secret. If a different authentication challenge occurs, stop and use the official portal or manual reports.
+- If the saved session expires, synchronization pauses until you sign in again, unless **Keep me signed in** is on. In that case the app signs in by itself and keeps trying through outages. It pauses, with a Home Assistant notification, only when BPU asks for a code or refuses the password twice. See **Verification codes** for ways to avoid that. Portal rate limits/errors pause until the configured interval or an explicit manual retry.
 - If portal sync fails, open the official BPU portal and export/print an hourly electricity or hourly water interval report (daily reports are still supported), then use the app's manual import feature. Check Logs for invalid/missing column messages. The UI accepts CSV or text-based PDF files, maximum 20 MiB.
 - The new Grid Consumption tracker is compatible with the native Energy dashboard, but its changes are recorded at sync time. It does not import historical statistics at their original timestamps. For date-accurate history, use the app dashboard. Bill/charge retrieval and forecasts are planned separately.
 - Both automated exports request Hourly. Older daily water reports remain supported. Zero readings are preserved; a single zero or spike may reflect delayed/aggregated data, not a confirmed leak. Timezone is America/New_York. DST duplicate local timestamps are rejected rather than guessed, and incomplete hourly days are flagged by reading count.

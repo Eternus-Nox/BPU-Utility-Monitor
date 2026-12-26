@@ -1,6 +1,6 @@
 # BPU Utility Monitor
 
-A Home Assistant app that reads your electricity and water use from the Jamestown (NY) Board of Public Utilities customer portal, and puts it in Home Assistant's Energy dashboard, hour by hour and with costs. Version 0.6.0. It isn't made by or connected to the BPU.
+A Home Assistant app that reads your electricity and water use from the Jamestown (NY) Board of Public Utilities customer portal, and puts it in Home Assistant's Energy dashboard, hour by hour and with costs. Version 0.7.0. It isn't made by or connected to the BPU.
 
 - [Install and update](INSTALL.md)
 - [Guide](bpu_utility_monitor/DOCS.md)

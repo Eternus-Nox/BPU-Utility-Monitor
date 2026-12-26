@@ -23,6 +23,7 @@ from urllib.parse import urlsplit, parse_qs
 from monitor import connect, summarize, main as monitor_main
 from rates import rate_worker, price_summary
 from portal_sync import ORIGIN, HOME, sync_once, atomic_write, safe_browser_env
+from authenticator import Authenticator, BadSecret, MAX_PICTURE, parse, read_qr
 
 LOG = logging.getLogger('bpu.app')
 MAX_UPLOAD = 20 * 1024 * 1024
@@ -88,8 +89,9 @@ class SavedLogin:
     """The BPU email and password, kept only when the user ticks "Keep me signed in".
 
     BPU ends every session about 8 hours after sign-in. With a saved sign-in the app can
-    sign in again by itself. It never answers a verification code: when BPU asks for one,
-    or refuses the password twice, automatic sign-in pauses until the user acts. An outage,
+    sign in again by itself. When BPU asks for a code it can only answer with one from the
+    user's own authenticator secret, if the user gave it. Without that, or when BPU refuses
+    the code or the password twice, automatic sign-in pauses until the user acts. An outage,
     a slow portal or any other temporary trouble never pauses it.
     The file is readable only by the app's own user, inside the app's private /data.
     """
@@ -140,7 +142,7 @@ class SignInUnclear(RuntimeError):
 
 
 class LoginFlow:
-    """All browser operations run on a single worker thread. Never stores passwords or OTPs."""
+    """All browser operations run on a single worker thread. Never stores passwords or codes."""
     def __init__(self, auth_file):
         self.auth_file=auth_file
         self.pw=self.browser=self.context=self.page=None
@@ -168,11 +170,25 @@ class LoginFlow:
         path=urlsplit(self.page.url).path
         if path.startswith('/customer/'): return self._save()
         if path=='/mfa-check':
-            self.page.locator('#confirmationNumber').wait_for(state='visible',timeout=15000)
+            self._code_box()
             self.started=time.monotonic()
             return 'mfa_required'
         self.close()
         return 'login_failed'
+    def _code_box(self):
+        """The box for the code. BPU's page for authenticator codes may name it differently."""
+        known=self.page.locator('#confirmationNumber')
+        other=self.page.locator('input:visible:not([type=hidden]):not([type=password]):not([type=checkbox]):not([type=radio]):not([type=submit]):not([type=button])')
+        end=time.monotonic()+15
+        while time.monotonic()<end:
+            if known.count()==1 and known.is_visible(): return known
+            if not known.count() and other.count()==1: return other
+            self.page.wait_for_timeout(250)
+        raise SignInUnclear('BPU shows a verification page this app does not know')
+    def texted(self):
+        """Whether BPU sent this code to a phone, so a code made here can't be the right one."""
+        try: return self.page.get_by_role('button',name=re.compile('resend',re.I)).first.is_visible()
+        except Exception: return False
     def _wait_for_answer(self):
         """Wait until BPU opens the account, asks for a code, or shows why it refused."""
         end=time.monotonic()+40
@@ -222,9 +238,11 @@ class LoginFlow:
         from playwright.sync_api import TimeoutError as PWTimeout
         self._origin()
         if urlsplit(self.page.url).path!='/mfa-check': raise RuntimeError('Verification page not active')
-        self.page.locator('#confirmationNumber').fill(code,timeout=10000)
+        self._code_box().fill(code,timeout=10000)
         if remember: self._remember_device()
-        self.page.get_by_role('button',name='Verify',exact=True).click(timeout=10000)
+        press=self.page.get_by_role('button',name='Verify',exact=True)
+        if press.count()!=1: press=self.page.get_by_role('button',name=re.compile(r'^\s*(verify|continue|submit|sign in)\b',re.I)).first
+        press.click(timeout=10000)
         try:self.page.wait_for_url(re.compile(r'^https://account\.jamestownnybpu\.gov/customer/'),timeout=12000)
         except PWTimeout: pass
         return self._result()
@@ -245,6 +263,7 @@ class Controller:
         self.lock=threading.Lock()
         self.busy=False
         self.saved=SavedLogin(auth_file.parent/'bpu-login.json')
+        self.codes=Authenticator(auth_file.parent/'bpu-authenticator.json')
         self.phase='authorized' if auth_file.is_file() else 'login_required'
         self.message='Saved session is available. Synchronization has not run yet.' if auth_file.is_file() else 'Connect your BPU account to start automatic synchronization.'
         self.next_sync=time.monotonic() if self._can_sync() else float('inf')
@@ -281,12 +300,40 @@ class Controller:
             gap=(dt.datetime.now(dt.UTC)-last).days+3
         except (KeyError,ValueError,TypeError): gap=0
         return max(1,min(31,max(usual,gap)))
+    def _own_code(self):
+        """BPU asks for a code, and the user gave this app the secret that makes it.
+
+        At most two tries, never with the same code, so the account can't get locked. Only one if
+        BPU seems to have texted a code. Leaves the page open, so the user can still type one.
+        """
+        self.update('signing_in','BPU asked for a code. The app is making it.')
+        result,used,texted='mfa_required',None,self.flow.texted()
+        try:
+            for _ in range(1 if texted else 2):
+                code=self.codes.fresh(used,self.stop)
+                if not code: break
+                result=self.flow.verify(code,remember=True);used=code
+                if result!='mfa_required': break
+        except Exception as exc:
+            raise SignInUnclear(f'The code page did not answer ({type(exc).__name__})') from None
+        finally: code=used=None
+        if result=='authorized':
+            self.codes.confirm()
+            LOG.info('BPU accepted the code from the authenticator secret')
+            return result
+        LOG.warning('BPU did not accept the code from the authenticator secret%s','. BPU seems to send codes by text message' if texted else '')
+        return 'mfa_required' if result=='mfa_required' else 'code_refused'
+    def _code_problem(self):
+        return ('BPU did not accept the code from your authenticator secret. In your BPU profile, check that codes come from the authenticator app and not by text message. '
+                'If you set it up again there, give this app the new secret.')
     def _auto_sign_in(self):
         """One automatic sign-in with the saved details. Returns None when there is nothing to try."""
         creds=self.saved.usable()
         if not creds: return None
         self.update('signing_in','The BPU session ended. Signing in again automatically.')
-        try: result=self.flow.login(*creds)
+        try:
+            result=self.flow.login(*creds)
+            if result=='mfa_required' and self.codes.present: result=self._own_code()
         except Exception as exc:
             self.flow.close()
             self.auto_errors+=1
@@ -306,10 +353,14 @@ class Controller:
             notify_ha(None)
             LOG.info('Signed in to BPU again automatically')
             return result
-        if result=='mfa_required':
+        if result in ('mfa_required','code_refused') and self.codes.present:
+            self.saved.pause('code')
+            self.update('mfa_required' if result=='mfa_required' else 'login_required',self._code_problem())
+            notify_ha('Syncing is paused. '+self._code_problem())
+        elif result=='mfa_required':
             self.saved.pause('code')
             self.update('mfa_required','BPU asked for a verification code during automatic sign-in. Enter the newest code below, or start a new sign-in later.')
-            notify_ha('BPU asked for a verification code, so syncing is paused. Open BPU Utilities and enter it. To stop these codes, turn off Multi-Factor Authentication in your profile on the BPU website.')
+            notify_ha('BPU asked for a verification code, so syncing is paused. Open BPU Utilities and enter it. There you can also let the app make these codes itself.')
         else:
             self.saved.pause('password')
             self.update('login_required','BPU did not accept the saved sign-in, so automatic sign-in is paused. Sign in again below.')
@@ -369,10 +420,13 @@ class Controller:
                         email,password,keep=payload
                         if keep: self.pending=(email,password)
                         else: self.pending=None;self.saved.forget()
-                        try: result=self.flow.login(email,password)
+                        try:
+                            result=self.flow.login(email,password)
+                            if result=='mfa_required' and self.codes.present: result=self._own_code()
                         finally: payload=();email=password=None
-                        if result=='login_failed': self.pending=None
-                        self.update(result,{'authorized':'BPU session was authorized.','mfa_required':'BPU requested phone verification. Enter the newest code below.','login_failed':'The portal did not accept sign-in. Check your details and try manually.'}[result])
+                        if result in ('login_failed','code_refused'): self.pending=None
+                        self.update(result,{'authorized':'BPU session was authorized.','mfa_required':'BPU requested phone verification. Enter the newest code below.','login_failed':'The portal did not accept sign-in. Check your details and try manually.','code_refused':''}[result])
+                        if result=='code_refused' or (result=='mfa_required' and self.codes.present): self.update('mfa_required' if result=='mfa_required' else 'login_required',self._code_problem())
                         if result=='authorized': self._signed_in()
                     elif action=='verify':
                         # A code asked for during automatic sign-in belongs to the details already saved.
@@ -386,6 +440,13 @@ class Controller:
                         self.saved.forget();self.pending=None
                         phase=self.phase
                         self.update(phase,'The saved BPU email and password were deleted from this app.')
+                    elif action=='authenticator':
+                        self.codes.save(payload[0]);payload=()
+                        if self.phase=='mfa_required': self.flow.close();self.pending=None
+                        self.update('authorized' if self.phase=='authorized' else 'login_required','The authenticator secret is saved. If BPU still asks for a code to finish the set-up there, use the one below.')
+                    elif action=='authenticator_forget':
+                        self.codes.forget()
+                        self.update(self.phase,'The authenticator secret was deleted from this app. BPU still asks for a code until you change that in your BPU profile.')
                     elif action=='resend':
                         self.flow.resend(); self.update('mfa_required','BPU confirmed a new verification code was sent.')
                     elif action=='retry':
@@ -438,7 +499,27 @@ def escape(v):return html.escape(str(v),quote=True)
 def fmt(v,unit=''):return '—' if v is None else f'{v:,.2f} {unit}'.rstrip()
 
 
-def view(controller,mqtt_ready,csrf,notice=''):
+def code_panel(codes,state,busy,has_login,hidden,button,show_code):
+    """How the app gets past BPU's code: with a secret of the user's own, or not at all."""
+    spaced=lambda code:f'{code[:len(code)//2]} {code[len(code)//2:]}'
+    shown=codes.show()
+    if not shown:
+        return f'''<details class="space" {"open" if state['phase']=='mfa_required' else ""}><summary>Let the app make the codes (optional)</summary>
+<p class="muted space">For BPU accounts that use an <b>authenticator app</b> for their codes. The app then signs in by itself, with the code on.</p>
+<ol class="muted"><li>On account.jamestownnybpu.gov, open your profile, set up Multi-Factor Authentication and choose <b>Authenticator App</b>. If you get codes by text message now, turn that off first.</li><li>BPU shows a QR code. Scan it with your own authenticator too, so you can always sign in yourself.</li><li>Take a screenshot of the QR code and choose it here, or paste the secret.</li><li>Type the code that this page then shows at BPU, and keep the recovery code BPU gives you.</li></ol>
+<form method="post" action="./authenticator" enctype="multipart/form-data" class="stack">{hidden()}<label>Screenshot of the QR code<input type="file" name="qr" accept="image/png,image/jpeg,image/webp"></label><label>Or the secret<input type="password" name="secret" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="1000"></label><button class="secondary" {"disabled" if busy else ""}>Save</button></form>
+<p class="muted space">The secret stays in this app's private storage, outside of backups. The picture isn't kept.</p></details>'''
+    now,left,after=shown
+    code=f'<p class="code">{escape(spaced(now))}</p><p class="muted">Good for {left} more seconds. After that: {escape(spaced(after))}</p>' if show_code or not codes.works else ''
+    if codes.works: text='<p class="muted space">Authenticator codes: On. The app makes them itself.</p>'
+    else:
+        step='press <b>Try automatic sign-in again</b> or sign in above' if has_login else 'sign in above'
+        text=f'<p class="space"><b>Authenticator secret saved.</b> Does BPU ask for a code to finish the set-up? Type this one. Then {step}.</p>'
+    show='' if code else button('code','Show code',disabled=busy)
+    return f'{text}{code}<div class="actions">{show}{button("authenticator_forget","Remove authenticator secret",disabled=busy)}</div>'
+
+
+def view(controller,mqtt_ready,csrf,notice='',show_code=False):
     state=controller.snapshot(); status=read_status(controller.state_file);electric,water=read_summaries(controller.store)
     prices=price_summary(controller.store/'rates.json')
     elec=electric or {}; wat=water or {}; has_session=controller.auth_file.is_file();busy=state['busy']
@@ -481,21 +562,23 @@ def view(controller,mqtt_ready,csrf,notice=''):
     elif has_session and state['phase']=='authorized':
         auth='<p class="notice">A local authorized session is present. Use Sync now to validate it, or clear it to connect again.</p>'
     else:
-        auth=f'''<form method="post" action="./login" class="stack">{hidden()}<label>BPU email<input type="email" name="email" autocomplete="username" maxlength="254" required></label><label>BPU password<input type="password" name="password" autocomplete="current-password" maxlength="1024" required></label><label class="check"><input type="checkbox" name="keep" value="yes" checked> Keep me signed in</label><p class="muted">BPU ends each session after about 8 hours. With this on, your email and password are saved in this app's private storage, and it signs in again by itself.</p><details><summary>Stop BPU from asking for a code</summary><p class="muted space">The code is a setting of your BPU account. On account.jamestownnybpu.gov, open your profile, choose <b>Disable Multi-Factor Authentication</b> and confirm it with one last code. After that your password alone opens your BPU account, so use one you use nowhere else.</p></details><button class="primary">{'Sign in again' if has_session else 'Connect BPU account'}</button></form>'''
+        auth=f'''<form method="post" action="./login" class="stack">{hidden()}<label>BPU email<input type="email" name="email" autocomplete="username" maxlength="254" required></label><label>BPU password<input type="password" name="password" autocomplete="current-password" maxlength="1024" required></label><label class="check"><input type="checkbox" name="keep" value="yes" checked> Keep me signed in</label><p class="muted">BPU ends each session after about 8 hours. With this on, your email and password are saved in this app's private storage, and it signs in again by itself.</p><details><summary>Or turn the code off at BPU</summary><p class="muted space">The code is a setting of your BPU account. On account.jamestownnybpu.gov, open your profile, choose <b>Disable Multi-Factor Authentication</b> and confirm it with one last code. After that your password alone opens your BPU account, so use one you use nowhere else.</p></details><button class="primary">{'Sign in again' if has_session else 'Connect BPU account'}</button></form>'''
     saved=getattr(controller,'saved',None)
     if saved is not None and saved.present:
         reason={'':'On.','code':'Paused: BPU asked for a code.','password':'Paused: BPU did not accept the saved password.'}.get(saved.paused,'Paused.')
         again=button("retry","Try automatic sign-in again",disabled=busy) if saved.paused and state['phase']!='mfa_required' else ''
         auth+=f'<p class="muted space">Automatic sign-in: {reason}</p><div class="actions">{again}{button("forget","Forget saved sign-in",disabled=busy)}</div>'
+    codes=getattr(controller,'codes',None)
+    if codes is not None: auth+=code_panel(codes,state,busy,saved is not None and saved.present,hidden,button,show_code)
     notice_html=f'<p class="notice" role="status">{escape(notice)}</p>' if notice else ''
     return f'''<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BPU Utility Monitor</title><style>
 :root{{color-scheme:light dark;--bg:#f4f7fa;--card:#fff;--text:#152631;--muted:#627382;--line:#dbe4eb;--accent:#087ea4;--soft:#e3f4fa;--shadow:0 8px 30px #1526310b}}@media(prefers-color-scheme:dark){{:root{{--bg:#111a21;--card:#18252e;--text:#eef5f7;--muted:#a2b5c0;--line:#344651;--accent:#53c4e5;--soft:#1d3744;--shadow:none}}}}*{{box-sizing:border-box}}body{{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 system-ui,sans-serif}}main{{max-width:1100px;margin:auto;padding:24px}}header{{display:flex;justify-content:space-between;align-items:center;gap:16px;margin:0 0 22px}}h1{{font-size:clamp(25px,4vw,36px);letter-spacing:-1.2px;margin:0}}h2{{font-size:19px;margin:0 0 13px}}p{{margin:0 0 10px}}.muted{{color:var(--muted)}}.grid{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}}.card{{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:21px;box-shadow:var(--shadow);min-width:0}}.metrics{{display:grid;grid-template-columns:1fr 1fr;gap:12px}}.metric{{background:var(--soft);border-radius:12px;padding:12px}}.metric small{{color:var(--muted);display:block}}.metric strong{{font-size:clamp(17px,3vw,25px);letter-spacing:-.5px;overflow-wrap:anywhere}}.chart{{display:grid;gap:9px;margin-top:17px}}.bar-row{{display:grid;grid-template-columns:45px minmax(18px,1fr) 110px;gap:9px;align-items:center;font-size:12px}}.bar-row b{{text-align:right}}.track{{height:12px;border-radius:8px;background:var(--line);overflow:hidden}}.bar{{height:100%;background:var(--accent);border-radius:8px}}.water .bar{{background:#4ea7c8}}.hourly-chart{{max-height:380px;overflow:auto}}.hour-row{{grid-template-columns:90px minmax(18px,1fr) 100px}}details{{margin-top:15px}}summary{{cursor:pointer;font-weight:600}}.stack{{display:grid;gap:12px}}label{{display:block;font-weight:600}}input{{display:block;width:100%;margin-top:4px;padding:10px 11px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--text);font:inherit}}button,a.refresh{{border-radius:9px;padding:10px 14px;border:1px solid var(--line);font:600 14px system-ui;cursor:pointer;color:var(--text);background:var(--bg);text-decoration:none;display:inline-block}}button.primary{{background:#087ea4;color:white;border-color:#087ea4}}button:disabled{{opacity:.55;cursor:not-allowed}}.actions{{display:flex;flex-wrap:wrap;gap:9px;margin-top:12px}}.notice{{padding:12px;background:var(--soft);border-radius:8px;margin-bottom:14px}}.status{{display:inline-block;background:var(--soft);color:var(--text);border-radius:999px;padding:5px 12px;font-weight:600;font-size:13px}}.space{{margin-top:16px}}dl{{display:grid;grid-template-columns:1fr auto;gap:8px;margin:12px 0}}dd{{margin:0;overflow-wrap:anywhere;text-align:right}}.full{{grid-column:1/-1}}@media(max-width:680px){{main{{padding:14px}}.grid{{grid-template-columns:1fr}}.card{{padding:16px}}header{{align-items:flex-start}}.bar-row{{grid-template-columns:40px 1fr 100px}}.hour-row{{grid-template-columns:86px 1fr 85px}}}}
-.check{{display:flex;align-items:center;gap:8px}}.check input{{width:auto;margin:0}}</style></head><body><main><header><div><h1>BPU Utilities</h1><p class="muted">Jamestown electricity &amp; water</p></div><a class="refresh" href="./">Refresh</a></header>{notice_html}
+.code{{font:700 30px/1.2 ui-monospace,monospace;letter-spacing:3px;margin:10px 0 4px}}ol{{padding-left:20px;margin:0 0 12px}}ol li{{margin-bottom:6px}}.check{{display:flex;align-items:center;gap:8px}}.check input{{width:auto;margin:0}}</style></head><body><main><header><div><h1>BPU Utilities</h1><p class="muted">Jamestown electricity &amp; water</p></div><a class="refresh" href="./">Refresh</a></header>{notice_html}
 <div class="grid"><section class="card"><h2>Electricity</h2><div class="metrics"><div class="metric"><small>Today's hourly usage</small><strong>{escape(fmt(elec.get('today_usage'),'kWh'))}</strong></div><div class="metric"><small>Last reported hour</small><strong>{escape(fmt(elec.get('latest_interval_usage'),'kWh'))}</strong></div></div>{freshness(elec)}<h3>Latest reported hours (ET)</h3>{hourly_graph(elec.get('hourly_usage',{}),'kWh')}<details><summary>Daily history</summary><p class="muted">Latest reported day: {escape(elec.get('latest_day','—'))} · {escape(fmt(elec.get('latest_day_usage'),'kWh'))}</p>{graph(elec.get('daily_usage',{}),'kWh')}</details></section>
 <section class="card water"><h2>Water</h2><div class="metrics"><div class="metric"><small>Today's hourly usage</small><strong>{escape(fmt(wat.get('today_gallons'),'gal'))}</strong></div><div class="metric"><small>Last reported hour</small><strong>{escape(fmt(wat.get('latest_interval_gallons'),'gal'))}</strong></div></div>{freshness(wat)}<h3>Latest reported hours (ET)</h3>{hourly_graph(wat.get('hourly_gallons',{}),'gal')}<details><summary>Daily history</summary><p class="muted">Latest reported day: {escape(wat.get('latest_day','—'))} · {escape(fmt(wat.get('latest_day_gallons'),'gal'))}</p>{graph(wat.get('daily_gallons',{}),'gal')}</details></section>
 <section class="card full"><h2>Utility prices</h2><div class="metrics"><div class="metric"><small>Electricity · USD/kWh</small><strong>${prices['electricity_price']:.5f}</strong></div><div class="metric"><small>Water · USD/gal</small><strong>${prices['water_price']:.6f}</strong></div><div class="metric"><small>Water + wastewater · USD/gal</small><strong>${prices['water_sewer_price']:.6f}</strong></div><div class="metric"><small>Fuel adjustment · USD/kWh</small><strong>${prices['electricity_fac']:.5f}</strong></div></div><dl><dt>FAC effective date</dt><dd>{escape(prices['fac_effective'])}</dd><dt>Monthly checks</dt><dd>{'Enabled' if controller.opts.get('automatic_rates',True) else 'Disabled'}</dd><dt>Rate verification</dt><dd>{escape(prices['rate_status'])}</dd></dl><p class="muted">Residential City of Jamestown rates; per-unit charges only. Monthly service charges and taxes are separate. Rates are checked monthly and retried daily if a new statement is not yet available.</p></section>
 <section class="card"><h2>Synchronization</h2><span class="status">{escape(state['phase'].replace('_',' ').title())}</span><p class="space">{escape(state['message'])}</p><dl><dt>Automatic updates</dt><dd>{'Every '+str(controller.opts['sync_hours'])+' h' if controller.opts['automatic_sync'] else 'Disabled'}</dd><dt>MQTT configured</dt><dd>{'Yes' if mqtt_ready else 'No'}</dd><dt>Last successful export (UTC)</dt><dd>{escape(str(status.get('last_success','—'))[:19].replace('T',' '))}</dd><dt>Most recent attempt</dt><dd>{escape(status.get('status','—'))}</dd><dt>Electricity export</dt><dd>{escape(export_info('electricity'))}</dd><dt>Water export</dt><dd>{escape(export_info('water'))}</dd></dl>{screenshots()}<div class="actions">{button('sync','Sync now','primary',busy or not (has_session or (saved is not None and saved.usable())) or state['phase']=='mfa_required')}{button('clear','Clear local session',disabled=busy or not has_session)}</div></section>
-<section class="card"><h2>BPU account connection</h2><p class="muted">Authenticate within your private Home Assistant app. Your password is stored unless you untick “Keep me signed in”. Codes are never stored.</p>{auth}</section>
+<section class="card"><h2>BPU account connection</h2><p class="muted">Authenticate within your private Home Assistant app. Your password is stored unless you untick “Keep me signed in”. Codes are never stored. An authenticator secret is stored only if you add it.</p>{auth}</section>
 <section class="card full"><h2>Import a utility report</h2><p class="muted">Optional PDF or CSV import when portal synchronization is unavailable. Existing timestamped readings are merged without duplicate totals.</p><form class="stack" method="post" action="./upload" enctype="multipart/form-data">{hidden()}<label>Report file<input type="file" name="report" accept=".pdf,.csv" required></label><button class="secondary">Import report</button></form></section></div><p class="muted space">BPU data is historical, not instantaneous. Zero or delayed readings are preserved as reported. No payments or account settings can be changed here.</p></main></body></html>'''
 
 
@@ -510,7 +593,7 @@ class WebHandler(BaseHTTPRequestHandler):
         return True
     def _send(self,body,status=200):
         self.send_response(status);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Cache-Control','no-store');self.send_header('Referrer-Policy','no-referrer');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Content-Security-Policy',"default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'self'");self.end_headers();self.wfile.write(body.encode('utf-8'))
-    def _page(self,notice='',status=200): self._send(view(self.app['controller'],self.app['mqtt'],self.app['csrf'],notice),status)
+    def _page(self,notice='',status=200,show_code=False): self._send(view(self.app['controller'],self.app['mqtt'],self.app['csrf'],notice,show_code),status)
     def _screenshot(self,kind):
         path=self.app['controller'].store/'debug'/f'{kind}.png'
         try:data=path.read_bytes()
@@ -523,14 +606,20 @@ class WebHandler(BaseHTTPRequestHandler):
         if shot:self._screenshot(shot.group(1));return
         if path not in ('/',''):self.send_error(404);return
         self._page()
+    def _done(self,accepted):
+        # Redirect relative to the ingress URL, preventing form re-submission on refresh.
+        self.send_response(303 if accepted else 409)
+        if accepted:self.send_header('Location','./')
+        self.send_header('Cache-Control','no-store');self.end_headers()
+        if not accepted:self.wfile.write(b'Action unavailable or another action is in progress. Return to the app page and refresh.')
     def do_POST(self):
         if not self._allowed():return
         action=urlsplit(self.path).path.strip('/')
         try:
             size=int(self.headers.get('Content-Length','0'))
-            if size<=0 or size>(MAX_UPLOAD+16384 if action=='upload' else 8192):raise ValueError()
+            if size<=0 or size>({'upload':MAX_UPLOAD+16384,'authenticator':MAX_PICTURE+16384}.get(action,8192)):raise ValueError()
             raw=self.rfile.read(size)
-            if action=='upload':
+            if action in ('upload','authenticator'):
                 content_type=self.headers.get('Content-Type','')
                 if not content_type.startswith('multipart/form-data;'):raise ValueError()
                 msg=BytesParser(policy=default).parsebytes(f'Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n'.encode()+raw)
@@ -539,7 +628,14 @@ class WebHandler(BaseHTTPRequestHandler):
                     name=part.get_param('name',header='content-disposition')
                     if name=='csrf': fields['csrf']=part.get_payload(decode=True).decode('utf-8')
                     elif name=='report': report=(part.get_filename(),part.get_payload(decode=True))
+                    elif name in ('secret','qr'): fields[name]=part.get_payload(decode=True)
                 if not secrets.compare_digest(fields.get('csrf',''),self.app['csrf']):self.send_error(403);return
+                if action=='authenticator':
+                    picture,text=fields.pop('qr',b''),fields.pop('secret',b'').decode('utf-8')
+                    raw=b'';msg=None
+                    if not picture and not text.strip():raise BadSecret('Choose a screenshot of the QR code, or paste the secret.')
+                    spec=parse(text if text.strip() else read_qr(picture));picture=text=None
+                    self._done(self.app['controller'].submit('authenticator',(spec,)));return
                 if not report or not report[0] or not report[1] or len(report[1])>MAX_UPLOAD:raise ValueError()
                 ext=Path(report[0]).suffix.lower()
                 if ext not in ('.pdf','.csv') or (ext=='.pdf' and not report[1].startswith(b'%PDF')):raise ValueError()
@@ -559,14 +655,12 @@ class WebHandler(BaseHTTPRequestHandler):
                 code=one('code')
                 if not re.fullmatch(r'\d{6}',code):raise ValueError()
                 payload=(code,)
-            elif action not in ('resend','cancel','sync','clear','forget','retry'):self.send_error(404);return
+            elif action=='code':self._page(show_code=True);return
+            elif action not in ('resend','cancel','sync','clear','forget','retry','authenticator_forget'):self.send_error(404);return
             accepted=self.app['controller'].submit(action,payload)
             payload=();raw=b'';data.clear()
-            # Redirect relative to the ingress URL, preventing form re-submission on refresh.
-            self.send_response(303 if accepted else 409)
-            if accepted:self.send_header('Location','./')
-            self.send_header('Cache-Control','no-store');self.end_headers()
-            if not accepted:self.wfile.write(b'Action unavailable or another action is in progress. Return to the app page and refresh.')
+            self._done(accepted)
+        except BadSecret as exc: self._page(str(exc),400)
         except (ValueError,TypeError,UnicodeError,OSError): self._page('Invalid request or unsupported report. No account change was made.',400)
 
 

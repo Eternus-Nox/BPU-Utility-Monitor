@@ -1,5 +1,10 @@
 # BPU Utility Monitor — install and update
 
+## Updating to 0.7.0
+
+1. Delete the old `bpu_utility_monitor` folder and copy the new one. Wait until the copy is done. Then **Check for updates** and **Update**. The build takes a few minutes.
+2. To let the app make BPU's codes itself, follow **Verification codes** in `DOCS.md`. This is optional.
+
 ## Updating to 0.6.0
 
 1. Turn off **Multi-Factor Authentication** in your profile on account.jamestownnybpu.gov, if you haven't yet.

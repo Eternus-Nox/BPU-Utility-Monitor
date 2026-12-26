@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0 — Codes from an authenticator app
+- **The app can make BPU's codes itself.** If your BPU account uses an authenticator app for its codes, give this app a screenshot of BPU's QR code, or the secret. It then signs in by itself with Multi-Factor Authentication on. This is optional.
+- Without a secret everything works as before: turn the code off at BPU, or type the code yourself.
+- The page shows the current code, so you can finish the set-up at BPU with it. Afterwards it is hidden, and **Show code** brings it back.
+- A code is never used twice. If BPU refuses two codes, or one when it seems to send codes by text message, automatic sign-in pauses and tells you why.
+- The secret is stored like the saved password: in the app's private storage, and left out of backups. Pictures aren't kept.
+
 ## 0.6.0 — Automatic sign-in that keeps going
 - **No more codes, if you turn them off at BPU.** The code is a setting of your BPU account: in your profile on account.jamestownnybpu.gov, choose **Disable Multi-Factor Authentication**. The app then signs in with your saved email and password alone. It still never gets around a code that BPU asks for.
 - An internet outage no longer ends automatic sign-in. 0.5.0 gave up for good after three failed tries. Now it keeps trying (after 10 minutes, 30 minutes, then every hour) and sends one notification if it lasts for hours.

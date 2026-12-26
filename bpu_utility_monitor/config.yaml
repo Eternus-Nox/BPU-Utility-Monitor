@@ -1,5 +1,5 @@
 name: BPU Utility Monitor
-version: "0.6.0"
+version: "0.7.0"
 slug: bpu_utility_monitor
 description: Jamestown BPU electricity and water monitor with local data storage and MQTT discovery
 arch:
